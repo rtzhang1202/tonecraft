@@ -5,6 +5,8 @@ import android.content.Intent;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.text.InputFilter;
 import android.text.InputType;
@@ -75,7 +77,11 @@ public class MainActivity extends Activity {
     private boolean mHookActive;
 
     // UI references for live sync
+    private final Handler mUiHandler = new Handler(Looper.getMainLooper());
+    private Runnable mAdaptiveResetTask;
     private TextView mStatusPill;
+    private TextView mAdaptivePill;
+    private TextView mLimiterStackText;
     private TextView mDiagText;
     private ParamRowBuilder.SliderRow mBassKey5Row;
     private ParamRowBuilder.SliderRow mTonalKey3Row;
@@ -83,6 +89,8 @@ public class MainActivity extends Activity {
     private ParamRowBuilder.SliderRow mRotKey1Row;
     private ParamRowBuilder.SwitchRow mKey6Switch;
     private ParamRowBuilder.SwitchRow mGuardSwitch;
+    private ParamRowBuilder.SwitchRow mKey3SafeSwitch;
+    private ParamRowBuilder.SwitchRow mAutoHeadroomSwitch;
 
     private HorizontalScrollView mPresetScroll;
     private LinearLayout mPresetChipRow;
@@ -149,6 +157,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        mUiHandler.removeCallbacksAndMessages(null);
         mAacDirect.release();
         mLocalDp.release();
     }
@@ -243,18 +252,33 @@ public class MainActivity extends Activity {
         topBar.addView(resetBtn);
         root.addView(topBar);
 
-        // 2. HERO CARD — 低音能量头牌 + 四档预设芯片
+        // 2. HERO CARD — 低音能量头牌 + 耦合体检 + 预设方案
         LinearLayout heroCard = UiTheme.makeCard(this, true);
+        LinearLayout heroHeader = new LinearLayout(this);
+        heroHeader.setOrientation(LinearLayout.HORIZONTAL);
+        heroHeader.setGravity(Gravity.CENTER_VERTICAL);
         TextView heroEyebrow = UiTheme.makeText(this, "核心低音控制 · AAC key=5", 12, true, p.primary);
-        heroCard.addView(heroEyebrow);
+        heroEyebrow.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        heroHeader.addView(heroEyebrow);
+        TextView auditBtn = UiTheme.makeActionChip(this, "耦合体检", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showCouplingAuditDialog();
+            }
+        });
+        auditBtn.setMinHeight(UiTheme.dp(this, 32));
+        auditBtn.setPadding(UiTheme.dp(this, 12), UiTheme.dp(this, 5), UiTheme.dp(this, 12), UiTheme.dp(this, 5));
+        auditBtn.setTextSize(12);
+        heroHeader.addView(auditBtn);
+        heroCard.addView(heroHeader);
 
         mBassKey5Row = ParamRowBuilder.makeSliderRow(
                 this,
-                "低音能量",
+                "低音能量（与音色/DP低频联动）",
                 "释放低频 -1.00",
                 "滚降收敛 +1.00",
-                "-1.00 释放原生低频（实测 +8 dB @ 100–200 Hz），+1.00 低频滚降并衰减极高频；日常建议 -0.50 ~ 0.00，出厂默认随系统音量联动。",
-                -1.0f, 1.0f, 0.05f, 0.0f, true,
+                "-1.00 释放原生低频（+8 dB@100–200 Hz），日常建议 -0.55~-0.70（避免 -1.00 叠加 key=3 塌陷）；已启用 110 ms 斜坡下发，PowerEQ 需 1–2 秒自适应收敛。",
+                -1.0f, 1.0f, 0.05f, -0.60f, true,
                 new ParamRowBuilder.ValueFormatter() {
                     @Override
                     public String format(float v) {
@@ -271,10 +295,17 @@ public class MainActivity extends Activity {
                         mCfg.activePreset = ToneCraftConfig.PRESET_CUSTOM;
                         mGuardSwitch.setCheckedSilently(true);
                         updatePresetChips();
+                        triggerPowerEqAdaptiveHint();
                         dispatchSingleAacParam(5, value, finished);
                     }
                 });
         heroCard.addView(mBassKey5Row.root);
+
+        mAdaptivePill = UiTheme.makePillBadge(this, "PowerEQ 已稳态 · 110 ms 斜坡平滑保护", false);
+        LinearLayout.LayoutParams apLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        apLp.topMargin = UiTheme.dp(this, 6);
+        heroCard.addView(mAdaptivePill, apLp);
 
         // Scrollable Preset Chip Row (默认增强音效 / 用户自定义预设 / 音乐·影院·游戏·语音 / 出厂原声 / ＋保存)
         TextView presetTitle = UiTheme.makeText(this, "预设方案（左右滑动 · 长按自定义预设可删除）",
@@ -336,11 +367,11 @@ public class MainActivity extends Activity {
 
         mTonalKey3Row = ParamRowBuilder.makeSliderRow(
                 this,
-                "音色平衡（key=3）",
-                "0.10 音乐 · 0.20 影院",
+                "音色平衡（key=3 · 自动避开高频黑洞）",
+                "安全净点 0.10 / 0.20",
                 "0.30 游戏 · 0.40 语音",
-                "扬声器有效连续区间 0.10~0.40：0.10 均衡通透，0.20 温暖中频，0.30 强低音冲击（+7.2 dB@100–200 Hz），0.40 清晰人声；区间内支持无级插值，默认 0.10。",
-                0.10f, 0.40f, 0.01f, 0.10f, false,
+                "0.10/0.20/0.30/0.40 为单路 PSLimiter 净点（0.29 属安全区）；开启安全吸附后自动绕开 0.32–0.34（-20 dB 高频黑洞）与 0.24/0.26 阶跃，斜坡平滑下发。",
+                0.10f, 0.40f, 0.01f, 0.29f, false,
                 new ParamRowBuilder.ValueFormatter() {
                     @Override
                     public String format(float v) {
@@ -351,16 +382,39 @@ public class MainActivity extends Activity {
                     @Override
                     public void onValueChanged(float value, boolean fromUser, boolean finished) {
                         if (!fromUser) return;
+                        float eff = ToneCraftConfig.sanitizeKey3(value, mCfg.key3SafeAvoid);
+                        if (Math.abs(eff - value) > 0.002f) {
+                            mTonalKey3Row.setValueSilently(eff);
+                        }
                         mCfg.masterEnabled = true;
                         mCfg.overrideGuard = true;
-                        mCfg.aacTonalKey3 = value;
+                        mCfg.aacTonalKey3 = eff;
                         mCfg.activePreset = ToneCraftConfig.PRESET_CUSTOM;
                         mGuardSwitch.setCheckedSilently(true);
                         updatePresetChips();
-                        dispatchSingleAacParam(3, value, finished);
+                        triggerPowerEqAdaptiveHint();
+                        dispatchSingleAacParam(3, eff, finished);
                     }
                 });
         aacCard.addView(mTonalKey3Row.root);
+
+        mKey3SafeSwitch = ParamRowBuilder.makeSwitchRow(
+                this,
+                "音色安全吸附（避开黑洞与阶跃）",
+                "自动绕开 0.32–0.34 高频黑洞与 0.24/0.26 阶跃，并将四档原厂净点精确对齐至 1e-6 以清零冗余 PSLimiter（默认开启）。",
+                true,
+                new ParamRowBuilder.OnSwitchToggle() {
+                    @Override
+                    public void onToggle(boolean checked) {
+                        mCfg.key3SafeAvoid = checked;
+                        if (checked) {
+                            mCfg.aacTonalKey3 = ToneCraftConfig.sanitizeKey3(mCfg.aacTonalKey3, true);
+                            mTonalKey3Row.setValueSilently(mCfg.aacTonalKey3);
+                        }
+                        dispatchFullConfig(true);
+                    }
+                });
+        aacCard.addView(mKey3SafeSwitch.root);
 
         mStereoKey2Row = ParamRowBuilder.makeSliderRow(
                 this,
@@ -634,8 +688,8 @@ public class MainActivity extends Activity {
         limCard.addView(UiTheme.makeText(this, "扬声器防破音限幅器（Limiter）", 16, true, p.onSurface));
 
         mLimSwitch = ParamRowBuilder.makeSwitchRow(
-                this, "启用输出限幅保护",
-                "在动态处理链路末端削峰，防止高增益低音导致 TFA9874 削波破音，强烈建议开启。", true,
+                this, "启用输出限幅保护（三级限压第 ② 级）",
+                "在动态处理链路末端削峰，防止高增益低音导致 TFA9874 削波破音；PostEQ 切换自动带 120 ms 淡化。", true,
                 new ParamRowBuilder.OnSwitchToggle() {
                     @Override
                     public void onToggle(boolean checked) {
@@ -645,6 +699,36 @@ public class MainActivity extends Activity {
                     }
                 });
         limCard.addView(mLimSwitch.root);
+
+        mAutoHeadroomSwitch = ParamRowBuilder.makeSwitchRow(
+                this, "低频自动限压余量补偿（与低音联动）",
+                "当 key=5 或 PostEQ 低频总负荷 > 3.5 dB 时，自动施加输入预衰减并联动限幅阈值，缓解三级限压泵动（不改动你的滑块原值，默认开启）。", true,
+                new ParamRowBuilder.OnSwitchToggle() {
+                    @Override
+                    public void onToggle(boolean checked) {
+                        mCfg.autoHeadroomEnabled = checked;
+                        dispatchFullConfig(true);
+                    }
+                });
+        limCard.addView(mAutoHeadroomSwitch.root);
+
+        // P1: 3-stage cascaded limiter stack visualizer box
+        LinearLayout stackBox = new LinearLayout(this);
+        stackBox.setOrientation(LinearLayout.VERTICAL);
+        stackBox.setBackground(UiTheme.roundedShape(this, p.surfaceContainerHigh, p.outlineVariant, 1, 16));
+        stackBox.setPadding(UiTheme.dp(this, 14), UiTheme.dp(this, 10), UiTheme.dp(this, 14), UiTheme.dp(this, 10));
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stLp.topMargin = UiTheme.dp(this, 8);
+        stLp.bottomMargin = UiTheme.dp(this, 4);
+        stackBox.addView(UiTheme.makeText(this, "当前三级限压链状态（实时联动）", 12, true, p.primary));
+        mLimiterStackText = UiTheme.makeText(this, "", 11.5f, false, p.onSurfaceVariant);
+        mLimiterStackText.setLineSpacing(UiTheme.dp(this, 3), 1.0f);
+        LinearLayout.LayoutParams lstLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lstLp.topMargin = UiTheme.dp(this, 4);
+        stackBox.addView(mLimiterStackText, lstLp);
+        limCard.addView(stackBox, stLp);
 
         LinearLayout limBox = ParamRowBuilder.makeCollapsibleGroup(
                 this, "限幅器详细参数（5 项）",
@@ -1013,6 +1097,7 @@ public class MainActivity extends Activity {
         mRotKey1Row.setValueSilently(mCfg.aacRotationKey1);
         mKey6Switch.setCheckedSilently(mCfg.aacEnableKey6);
         mGuardSwitch.setCheckedSilently(mCfg.overrideGuard);
+        mKey3SafeSwitch.setCheckedSilently(mCfg.key3SafeAvoid);
         updatePresetChips();
 
         mDpSwitch.setCheckedSilently(mCfg.dpEnabled);
@@ -1029,6 +1114,7 @@ public class MainActivity extends Activity {
         syncMbcBandUi();
 
         mLimSwitch.setCheckedSilently(mCfg.limiterEnabled);
+        mAutoHeadroomSwitch.setCheckedSilently(mCfg.autoHeadroomEnabled);
         mLimThreshRow.setValueSilently(mCfg.limiterThresholdDb);
         mLimRatioRow.setValueSilently(mCfg.limiterRatio);
         mLimAttackRow.setValueSilently(mCfg.limiterAttackMs);
@@ -1148,11 +1234,101 @@ public class MainActivity extends Activity {
                 ? "system_server Session 0 直控 Effect ID 11"
                 : mAacDirect.getPathSummary();
         String dpInfo = mHookActive ? "由 system_server Session 0 托管" : ("本地托管 · " + mLocalDp.getStatus());
+        if (mLimiterStackText != null) {
+            mLimiterStackText.setText(mCfg.limiterStackSummary());
+        }
         mDiagText.setText("AAC 通路：" + aacPath
                 + "\n动态处理：" + dpInfo
                 + "\n持久化：/data/system/tonecraft.json (v" + ToneCraftConfig.SCHEMA_VERSION
                 + " · 自定义预设 " + mCfg.presets.size() + " 个)"
                 + (mHookActive ? ("\n钩子状态：" + hookStatus) : "\n提示：请在 LSPosed / Vector 勾选「系统框架 + NothingAudioEffectService」并重启以启用防覆写与开机自启"));
+    }
+
+    /** P2: Display 1.8s PowerEQ adaptive convergence hint after key=5 / key=3 updates. */
+    private void triggerPowerEqAdaptiveHint() {
+        if (mAdaptivePill == null) return;
+        UiTheme.Palette p = UiTheme.colors(this);
+        mAdaptivePill.setText("PowerEQ 正在自适应收敛 (约 1.8 s)...");
+        mAdaptivePill.setTextColor(p.onPrimaryContainer);
+        mAdaptivePill.setBackground(UiTheme.roundedShape(this, p.primaryContainer, 0, 0, UiTheme.RADIUS_PILL));
+        if (mAdaptiveResetTask != null) {
+            mUiHandler.removeCallbacks(mAdaptiveResetTask);
+        }
+        mAdaptiveResetTask = new Runnable() {
+            @Override
+            public void run() {
+                if (mAdaptivePill == null) return;
+                UiTheme.Palette p2 = UiTheme.colors(MainActivity.this);
+                mAdaptivePill.setText("PowerEQ 已稳态 · 110 ms 斜坡平滑保护");
+                mAdaptivePill.setTextColor(p2.onSurfaceVariant);
+                mAdaptivePill.setBackground(UiTheme.roundedShape(
+                        MainActivity.this, p2.surfaceContainerHigh, 0, 0, UiTheme.RADIUS_PILL));
+            }
+        };
+        mUiHandler.postDelayed(mAdaptiveResetTask, 1800L);
+    }
+
+    /** P3: One-tap Coupling Audit M3 Dialog scanning key=3/key=5/DP/Limiter/TFA coupling risks. */
+    private void showCouplingAuditDialog() {
+        UiTheme.Palette p = UiTheme.colors(this);
+        final ToneCraftConfig.CouplingAuditResult res = mCfg.runCouplingAudit();
+        final UiTheme.BottomSheet dlg = UiTheme.createM3Dialog(
+                this, "耦合体检报告", res.headline);
+
+        // Verdict pill + live 3-stage limiter summary
+        TextView badge = UiTheme.makePillBadge(this, res.headline, res.riskLevel == 0);
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bLp.bottomMargin = UiTheme.dp(this, 10);
+        dlg.body.addView(badge, bLp);
+
+        TextView detailTv = UiTheme.makeText(this, res.details, 12.5f, false, p.onSurface);
+        detailTv.setLineSpacing(UiTheme.dp(this, 3), 1.0f);
+        dlg.body.addView(detailTv);
+
+        LinearLayout stackCard = new LinearLayout(this);
+        stackCard.setOrientation(LinearLayout.VERTICAL);
+        stackCard.setBackground(UiTheme.roundedShape(this, p.surfaceContainerHigh, 0, 0, 16));
+        stackCard.setPadding(UiTheme.dp(this, 12), UiTheme.dp(this, 10), UiTheme.dp(this, 12), UiTheme.dp(this, 10));
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        scLp.topMargin = UiTheme.dp(this, 12);
+        stackCard.addView(UiTheme.makeText(this, "三级限压链快照", 11.5f, true, p.primary));
+        TextView stv = UiTheme.makeText(this, mCfg.limiterStackSummary(), 11.5f, false, p.onSurfaceVariant);
+        stv.setLineSpacing(UiTheme.dp(this, 2), 1.0f);
+        LinearLayout.LayoutParams stvLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stvLp.topMargin = UiTheme.dp(this, 4);
+        stackCard.addView(stv, stvLp);
+        dlg.body.addView(stackCard, scLp);
+
+        if (res.canAutoOptimize) {
+            TextView optBtn = UiTheme.makeButton(this, "一键安全优化", UiTheme.ButtonStyle.TONAL,
+                    new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            mCfg.applyCouplingSafeFix();
+                            syncUiFromConfig();
+                            triggerPowerEqAdaptiveHint();
+                            dispatchFullConfig(true);
+                            Toast.makeText(MainActivity.this, "已应用耦合安全优化", Toast.LENGTH_SHORT).show();
+                            dlg.dismiss();
+                        }
+                    });
+            dlg.footer.addView(optBtn);
+        }
+        TextView closeBtn = UiTheme.makeButton(this, "关闭", UiTheme.ButtonStyle.FILLED,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        dlg.dismiss();
+                    }
+                });
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp.leftMargin = UiTheme.dp(this, 8);
+        dlg.footer.addView(closeBtn, cLp);
+        dlg.show();
     }
 
     private void showLogSheet() {

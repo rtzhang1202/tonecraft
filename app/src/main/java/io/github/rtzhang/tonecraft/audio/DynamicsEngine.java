@@ -48,6 +48,10 @@ public final class DynamicsEngine {
     }
 
     public synchronized void apply(ToneCraftConfig cfg, boolean speakerActive) {
+        apply(cfg, speakerActive, null);
+    }
+
+    public synchronized void apply(ToneCraftConfig cfg, boolean speakerActive, float[] postEqGainsOverride) {
         if (cfg == null) return;
         boolean shouldEnable = speakerActive && cfg.masterEnabled && cfg.dpEnabled;
         if (!shouldEnable) {
@@ -67,7 +71,9 @@ public final class DynamicsEngine {
         }
         try {
             cfg.clampAll();
-            mDp.setInputGainAllChannelsTo(cfg.dpInputGainDb);
+            float effInputGain = cfg.effectiveInputGainDb();
+            float effLimThresh = cfg.effectiveLimiterThresholdDb();
+            mDp.setInputGainAllChannelsTo(effInputGain);
 
             // PreEQ (5-band): keep stage enabled and zero gains when toggled off for zero-click AIDL stability
             DynamicsProcessing.Eq preEq = new DynamicsProcessing.Eq(
@@ -97,16 +103,18 @@ public final class DynamicsEngine {
             }
             mDp.setMbcAllChannelsTo(mbc);
 
-            // PostEQ (10-band)
+            // PostEQ (10-band) — supports 120ms crossfade gain override
             DynamicsProcessing.Eq postEq = new DynamicsProcessing.Eq(
                     true, true, ToneCraftConfig.POST_EQ_FREQS.length);
             for (int i = 0; i < ToneCraftConfig.POST_EQ_FREQS.length; i++) {
-                float gain = cfg.postEqEnabled ? cfg.postEqGains[i] : 0.0f;
+                float gain = (postEqGainsOverride != null && i < postEqGainsOverride.length)
+                        ? postEqGainsOverride[i]
+                        : (cfg.postEqEnabled ? cfg.postEqGains[i] : 0.0f);
                 postEq.setBand(i, new DynamicsProcessing.EqBand(true, ToneCraftConfig.POST_EQ_FREQS[i], gain));
             }
             mDp.setPostEqAllChannelsTo(postEq);
 
-            // Limiter (all 5 parameters)
+            // Limiter (all 5 parameters, with auto-headroom threshold linkage)
             DynamicsProcessing.Limiter lim = new DynamicsProcessing.Limiter(
                     true,
                     cfg.limiterEnabled,
@@ -114,7 +122,7 @@ public final class DynamicsEngine {
                     cfg.limiterAttackMs,
                     cfg.limiterReleaseMs,
                     cfg.limiterRatio,
-                    cfg.limiterThresholdDb,
+                    effLimThresh,
                     cfg.limiterPostGainDb);
             mDp.setLimiterAllChannelsTo(lim);
 
@@ -124,6 +132,21 @@ public final class DynamicsEngine {
             Log.e(TAG, "apply DynamicsProcessing failed, recreating next cycle", t);
             mStatus = "异常重连中";
             release();
+        }
+    }
+
+    /** Fast PostEQ-only update for 120ms crossfade ramp without touching other DP stages. */
+    public synchronized void updatePostEqGainsOnly(float[] gains) {
+        if (mDp == null || !mCreated || gains == null) return;
+        try {
+            DynamicsProcessing.Eq postEq = new DynamicsProcessing.Eq(
+                    true, true, ToneCraftConfig.POST_EQ_FREQS.length);
+            for (int i = 0; i < ToneCraftConfig.POST_EQ_FREQS.length; i++) {
+                float g = i < gains.length ? ToneCraftConfig.clampF(gains[i], -12f, 12f) : 0f;
+                postEq.setBand(i, new DynamicsProcessing.EqBand(true, ToneCraftConfig.POST_EQ_FREQS[i], g));
+            }
+            mDp.setPostEqAllChannelsTo(postEq);
+        } catch (Throwable ignored) {
         }
     }
 

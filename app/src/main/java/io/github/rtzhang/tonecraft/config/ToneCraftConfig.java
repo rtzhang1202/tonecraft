@@ -221,6 +221,10 @@ public final class ToneCraftConfig {
     public float limiterReleaseMs = 60.0f;    // [20.0, 200.0]
     public float limiterPostGainDb = 0.0f;    // [-6.0, +6.0]
 
+    // Coupling guardrails (P0/P1)
+    public boolean key3SafeAvoid = true;        // Avoid 0.32-0.34 high-freq black hole & 0.24/0.26 step
+    public boolean autoHeadroomEnabled = true;  // Auto pre-attenuation & limiter headroom on bass boost
+
     public long updatedAtMs = 0L;
 
     // Schema v2: user-named presets persisted alongside active config
@@ -337,6 +341,8 @@ public final class ToneCraftConfig {
         this.limiterAttackMs = src.limiterAttackMs;
         this.limiterReleaseMs = src.limiterReleaseMs;
         this.limiterPostGainDb = src.limiterPostGainDb;
+        this.key3SafeAvoid = src.key3SafeAvoid;
+        this.autoHeadroomEnabled = src.autoHeadroomEnabled;
         this.updatedAtMs = System.currentTimeMillis();
         clampAll();
     }
@@ -478,6 +484,206 @@ public final class ToneCraftConfig {
                 || Math.abs(aacTonalKey3 - 0.40f) < 0.005f;
     }
 
+    /**
+     * P0: Sanitize key=3 to avoid hardware mobile.config 0.32-0.34 (-18..-27.5 dB) high-freq black hole
+     * and 0.24/0.26 (-1.3..-3.5 dB) step, and align IEEE float exact net-points (0.10/0.20/0.30/0.40)
+     * so libMobileAPI_SHARED.so's |s1 - anchor| < 1e-6 branch zeroes the 3 unused PSLimiters.
+     * Note: 0.29 (default enhanced preset) sits in the safe zone [0.28, 0.30] and is preserved untouched.
+     */
+    public static float sanitizeKey3(float raw, boolean safeAvoid) {
+        float v = clampF(raw, 0.10f, 0.40f);
+        // Micro-snap exact scene net points (avoid float drift like 0.29999998 missing 1e-6 check)
+        if (Math.abs(v - 0.10f) <= 0.006f) return 0.10f;
+        if (Math.abs(v - 0.20f) <= 0.006f) return 0.20f;
+        if (Math.abs(v - 0.30f) <= 0.006f) return 0.30f;
+        if (Math.abs(v - 0.40f) <= 0.006f) return 0.40f;
+        if (!safeAvoid) return Math.round(v * 100.0f) / 100.0f;
+        // Avoid 0.31-0.355 high-frequency black hole (-18..-27.5 dB @ 5-16 kHz)
+        if (v > 0.306f && v < 0.355f) {
+            return v <= 0.33f ? 0.30f : 0.36f;
+        }
+        // Avoid 0.235-0.265 broadband step cliff
+        if (v > 0.235f && v < 0.265f) {
+            return v <= 0.25f ? 0.22f : 0.28f;
+        }
+        return Math.round(v * 100.0f) / 100.0f;
+    }
+
+    public static boolean isKey3InBlackHole(float k3) {
+        return k3 >= 0.315f && k3 <= 0.355f;
+    }
+
+    public static boolean isKey3InStepZone(float k3) {
+        return k3 >= 0.235f && k3 <= 0.265f;
+    }
+
+    /** P1: Estimate combined low-frequency boost load (dB) across DP EQ and AAC key=5. */
+    public float computeBassLoadDb() {
+        float eqBass = 0f;
+        if (dpEnabled && postEqEnabled) {
+            for (int i = 0; i < 3 && i < postEqGains.length; i++) {
+                if (postEqGains[i] > eqBass) eqBass = postEqGains[i];
+            }
+        }
+        if (dpEnabled && preEqEnabled) {
+            float preBass = Math.max(preEqGains[0], preEqGains[1]);
+            if (preBass > 0f) eqBass += preBass;
+        }
+        float aacBass = (aacEnableKey6 && aacBassKey5 < -0.30f)
+                ? (-0.30f - aacBassKey5) * 5.0f
+                : 0f;
+        return Math.max(0f, eqBass + aacBass);
+    }
+
+    /** P1: Automatic pre-attenuation (<= 0 dB) when bass load exceeds safe headroom (3.5 dB). */
+    public float computeAutoHeadroomAttenDb() {
+        if (!dpEnabled || !autoHeadroomEnabled) return 0f;
+        float load = computeBassLoadDb();
+        if (load <= 3.5f) return 0f;
+        return -clampF((load - 3.5f) * 0.55f, 0f, 6.0f);
+    }
+
+    public float effectiveInputGainDb() {
+        return clampF(dpInputGainDb + computeAutoHeadroomAttenDb(), -12.0f, 6.0f);
+    }
+
+    public float effectiveLimiterThresholdDb() {
+        if (!dpEnabled || !limiterEnabled || !autoHeadroomEnabled) return limiterThresholdDb;
+        float load = computeBassLoadDb();
+        if (load <= 3.5f) return limiterThresholdDb;
+        float linked = -1.5f - (load - 3.5f) * 0.22f;
+        return clampF(Math.min(limiterThresholdDb, linked), -6.0f, 0.0f);
+    }
+
+    /** P1: 3-stage cascaded limiter stack live status summary for UI visualization. */
+    public String limiterStackSummary() {
+        String s1;
+        if (!aacEnableKey6) {
+            s1 = "① Dirac PSLimiter：已旁路（无原厂多段保护）";
+        } else if (isExactSceneValue()) {
+            s1 = "① Dirac PSLimiter：单路净点（" + nearestConfigName() + "，其余 3 路已清零）";
+        } else {
+            s1 = String.format(Locale.US, "① Dirac PSLimiter：中间值多路级联（k3=%.2f）", aacTonalKey3);
+        }
+        String s2;
+        if (!dpEnabled || !limiterEnabled) {
+            s2 = "② DP Limiter：已关闭";
+        } else {
+            float atten = computeAutoHeadroomAttenDb();
+            float effTh = effectiveLimiterThresholdDb();
+            if (autoHeadroomEnabled && atten < -0.05f) {
+                s2 = String.format(Locale.US, "② DP Limiter：生效 · 联动阈值 %.1f dB（自动余量 %+.1f dB）", effTh, atten);
+            } else {
+                s2 = String.format(Locale.US, "② DP Limiter：生效 · 阈值 %.1f dB / %.0f:1", limiterThresholdDb, limiterRatio);
+            }
+        }
+        float load = computeBassLoadDb();
+        String risk = load >= 9.0f ? "高" : (load >= 5.5f ? "中" : "低");
+        String s3 = String.format(Locale.US, "③ TFA9874 SmartPA：硬件振幅保护常驻（低频负荷 %.1f dB · 泵动风险：%s）", load, risk);
+        return s1 + "\n" + s2 + "\n" + s3;
+    }
+
+    /** P3: One-tap coupling audit result. */
+    public static final class CouplingAuditResult {
+        public final int riskLevel; // 0 = 安全通过, 1 = 存在优化建议, 2 = 发现高危耦合
+        public final String headline;
+        public final String details;
+        public final boolean canAutoOptimize;
+
+        public CouplingAuditResult(int riskLevel, String headline, String details, boolean canAutoOptimize) {
+            this.riskLevel = riskLevel;
+            this.headline = headline;
+            this.details = details;
+            this.canAutoOptimize = canAutoOptimize;
+        }
+    }
+
+    public CouplingAuditResult runCouplingAudit() {
+        int risk = 0;
+        boolean canFix = false;
+        StringBuilder sb = new StringBuilder();
+
+        // 1. key=3 black hole & step check (note: 0.29 is in safe zone [0.26..0.32] avoiding 0.32-0.34)
+        if (isKey3InBlackHole(aacTonalKey3)) {
+            risk = Math.max(risk, 2);
+            canFix = true;
+            sb.append("• [高危] 音色 key=3=").append(String.format(Locale.US, "%.2f", aacTonalKey3))
+                    .append(" 位于 0.32–0.34 高频黑洞区（实测 5–16 kHz 衰减 -18~-27.5 dB），建议移至 0.30 或 ≥0.36。\n");
+        } else if (isKey3InStepZone(aacTonalKey3)) {
+            risk = Math.max(risk, 1);
+            canFix = true;
+            sb.append("• [提示] 音色 key=3=").append(String.format(Locale.US, "%.2f", aacTonalKey3))
+                    .append(" 位于 0.24–0.26 边界阶跃区，建议吸附至 0.22 或 0.28–0.30。\n");
+        } else if (isExactSceneValue()) {
+            sb.append("• [安全] 音色 key=3=").append(String.format(Locale.US, "%.2f", aacTonalKey3))
+                    .append(" 命中原厂单路 PSLimiter 净点，无多路限压叠加。\n");
+        } else {
+            sb.append("• [安全] 音色 key=3=").append(String.format(Locale.US, "%.2f", aacTonalKey3))
+                    .append(" 处于安全连续区（避开 0.32–0.34 黑洞与 0.24/0.26 阶跃）；若追求单路限压净点可微调至 ")
+                    .append(String.format(Locale.US, "%.2f", nearestSceneFloat())).append("。\n");
+        }
+
+        // 2. key=5 x key=3 collapse combo
+        if (aacEnableKey6 && aacBassKey5 <= -0.80f && aacTonalKey3 >= 0.22f && aacTonalKey3 <= 0.36f) {
+            risk = Math.max(risk, 2);
+            canFix = true;
+            sb.append(String.format(Locale.US,
+                    "• [高危] 低音 key=5=%.2f 与 key=3=%.2f 叠加易触发 -10 dB 宽带塌陷与 -4.4 dB PowerEQ 慢泵动，建议 key=5 控制在 -0.55 ~ -0.70。\n",
+                    aacBassKey5, aacTonalKey3));
+        } else {
+            sb.append(String.format(Locale.US,
+                    "• [安全] 低音 key=5=%+.2f 未进入极端塌陷区（已启用 110 ms 斜坡平滑下发）。\n", aacBassKey5));
+        }
+
+        // 3. 3-stage limiter & auto headroom check
+        float load = computeBassLoadDb();
+        float atten = computeAutoHeadroomAttenDb();
+        if (!aacEnableKey6 && dpEnabled && postEqEnabled && load >= 4.0f) {
+            risk = Math.max(risk, 1);
+            sb.append("• [提示] AAC 关闭下叠加较大 PostEQ 低频易引发中频 -1.9 dB 泵动，建议开启 AAC 或降低输入增益。\n");
+        }
+        if (dpEnabled && load >= 5.0f) {
+            if (autoHeadroomEnabled) {
+                sb.append(String.format(Locale.US,
+                        "• [安全] 低频总负荷 %.1f dB：自动余量补偿已介入（输入预衰减 %+.1f dB，联动限幅阈值 %.1f dB），有效抑制三重限压泵动。\n",
+                        load, atten, effectiveLimiterThresholdDb()));
+            } else if (dpInputGainDb > -2.0f) {
+                risk = Math.max(risk, 1);
+                canFix = true;
+                sb.append(String.format(Locale.US,
+                        "• [提示] 低频负荷 %.1f dB 且未开启自动余量补偿，建议开启「自动限压余量补偿」或将输入增益调至 -2.0 dB。\n", load));
+            }
+        } else {
+            sb.append(String.format(Locale.US, "• [安全] 当前低频负荷 %.1f dB，三级限压余量充足。\n", load));
+        }
+
+        // 4. Ramp & PostEQ fade guardrails
+        sb.append("• [已启用] 110 ms 参数斜坡下发 + 120 ms DP PostEQ 淡化 + PowerEQ 1.8 s 收敛提示。");
+
+        String headline = risk == 2 ? "发现高危耦合风险"
+                : (risk == 1 ? "存在可优化耦合项" : "体检通过 · 当前组合安全");
+        return new CouplingAuditResult(risk, headline, sb.toString(), canFix);
+    }
+
+    public float nearestSceneFloat() {
+        if (aacTonalKey3 < 0.15f) return 0.10f;
+        if (aacTonalKey3 < 0.25f) return 0.20f;
+        if (aacTonalKey3 < 0.35f) return 0.30f;
+        return 0.40f;
+    }
+
+    /** Apply safe optimizations for high-risk coupling issues without wiping user EQ character. */
+    public void applyCouplingSafeFix() {
+        this.key3SafeAvoid = true;
+        this.autoHeadroomEnabled = true;
+        this.aacTonalKey3 = sanitizeKey3(this.aacTonalKey3, true);
+        if (this.aacBassKey5 <= -0.80f && this.aacTonalKey3 >= 0.22f && this.aacTonalKey3 <= 0.36f) {
+            this.aacBassKey5 = -0.65f;
+        }
+        this.updatedAtMs = System.currentTimeMillis();
+        clampAll();
+    }
+
     public void clampAll() {
         aacBassKey5 = clampF(aacBassKey5, -1.0f, 1.0f);
         aacTonalKey3 = clampF(aacTonalKey3, 0.10f, 0.40f);
@@ -553,6 +759,8 @@ public final class ToneCraftConfig {
         o.put("limiterAttackMs", round2(limiterAttackMs));
         o.put("limiterReleaseMs", round2(limiterReleaseMs));
         o.put("limiterPostGainDb", round2(limiterPostGainDb));
+        o.put("key3SafeAvoid", key3SafeAvoid);
+        o.put("autoHeadroomEnabled", autoHeadroomEnabled);
         return o;
     }
 
@@ -612,6 +820,8 @@ public final class ToneCraftConfig {
         c.limiterAttackMs = (float) o.optDouble("limiterAttackMs", 2.0);
         c.limiterReleaseMs = (float) o.optDouble("limiterReleaseMs", 60.0);
         c.limiterPostGainDb = (float) o.optDouble("limiterPostGainDb", 0.0);
+        c.key3SafeAvoid = o.optBoolean("key3SafeAvoid", true);
+        c.autoHeadroomEnabled = o.optBoolean("autoHeadroomEnabled", true);
         c.clampAll();
         return c;
     }

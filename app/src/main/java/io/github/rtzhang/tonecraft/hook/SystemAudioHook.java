@@ -2,10 +2,12 @@ package io.github.rtzhang.tonecraft.hook;
 
 import android.content.Context;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -38,6 +40,11 @@ public final class SystemAudioHook {
     private static volatile float sAppliedKey2 = Float.NaN;
     private static volatile float sAppliedKey1 = Float.NaN;
     private static volatile Boolean sAppliedKey6 = null;
+    private static final float[] sAppliedPostEq = new float[ToneCraftConfig.POST_EQ_FREQS.length];
+    private static volatile boolean sDpWasEnabled = false;
+    private static volatile Handler sRampHandler;
+    private static final AtomicInteger sAacRampGen = new AtomicInteger(0);
+    private static final AtomicInteger sDpRampGen = new AtomicInteger(0);
     private static final DynamicsEngine sDpEngine = new DynamicsEngine();
     private static final ThreadLocal<Boolean> sInternalCall = new ThreadLocal<Boolean>() {
         @Override
@@ -244,6 +251,22 @@ public final class SystemAudioHook {
         sFieldContext = findFieldByNameSafe(cls, "b");
     }
 
+    private static Handler rampHandler() {
+        Handler h = sRampHandler;
+        if (h == null) {
+            synchronized (SystemAudioHook.class) {
+                h = sRampHandler;
+                if (h == null) {
+                    HandlerThread ht = new HandlerThread("ToneCraft-Ramp");
+                    ht.start();
+                    h = new Handler(ht.getLooper());
+                    sRampHandler = h;
+                }
+            }
+        }
+        return h;
+    }
+
     private static void applyConfigNow(ToneCraftConfig cfg, boolean resetFactory) {
         applyConfigNow(cfg, resetFactory, false);
     }
@@ -252,12 +275,16 @@ public final class SystemAudioHook {
         Object impl = sImpl;
         Context ctx = extractContext(impl);
         if (resetFactory) {
+            sAacRampGen.incrementAndGet();
+            sDpRampGen.incrementAndGet();
             sAppliedCfgName = null;
             sAppliedKey3 = Float.NaN;
             sAppliedKey5 = Float.NaN;
             sAppliedKey2 = Float.NaN;
             sAppliedKey1 = Float.NaN;
             sAppliedKey6 = null;
+            sDpWasEnabled = false;
+            for (int i = 0; i < sAppliedPostEq.length; i++) sAppliedPostEq[i] = 0f;
             sDpEngine.apply(cfg, false);
             if (impl != null) {
                 sInternalCall.set(Boolean.TRUE);
@@ -286,36 +313,110 @@ public final class SystemAudioHook {
         boolean spk = (impl == null) || (isSpeakerRoute(impl) && !isInCommunication(impl));
         boolean aacSent = false;
         if (impl != null && cfg.masterEnabled) {
-            applyAacInternal(impl, cfg, forceAll);
+            applyAacWithRamp(impl, cfg, forceAll);
             aacSent = true;
         }
-        sDpEngine.apply(cfg, spk);
-        HookLog.report(ctx, "applied " + cfg.summaryLine() + " | aac=" + aacSent + " spk=" + spk + " DP=" + sDpEngine.getStatus());
+        applyDpWithFade(cfg, spk, forceAll);
+        HookLog.report(ctx, "applied " + cfg.summaryLine()
+                + String.format(java.util.Locale.US, " | effIn=%.1fdB effLim=%.1fdB",
+                cfg.effectiveInputGainDb(), cfg.effectiveLimiterThresholdDb())
+                + " | aac=" + aacSent + " spk=" + spk + " DP=" + sDpEngine.getStatus());
+    }
+
+    /**
+     * P0/P2: Hysteresis config selector to avoid repeated AAC_setConfig flips near 0.15/0.25/0.35.
+     */
+    private static String selectConfigWithHysteresis(float k3, String prevCfg) {
+        if (ToneCraftConfig.PRESET_MUSIC.equals(prevCfg) && k3 < 0.165f) return ToneCraftConfig.PRESET_MUSIC;
+        if (ToneCraftConfig.PRESET_MOVIE.equals(prevCfg) && k3 >= 0.135f && k3 < 0.265f) return ToneCraftConfig.PRESET_MOVIE;
+        if (ToneCraftConfig.PRESET_GAME.equals(prevCfg) && k3 >= 0.235f && k3 < 0.365f) return ToneCraftConfig.PRESET_GAME;
+        if (ToneCraftConfig.PRESET_SPEECH.equals(prevCfg) && k3 >= 0.335f) return ToneCraftConfig.PRESET_SPEECH;
+        if (k3 < 0.15f) return ToneCraftConfig.PRESET_MUSIC;
+        if (k3 < 0.25f) return ToneCraftConfig.PRESET_MOVIE;
+        if (k3 < 0.35f) return ToneCraftConfig.PRESET_GAME;
+        return ToneCraftConfig.PRESET_SPEECH;
+    }
+
+    /**
+     * P0: 110 ms (5 steps x 22 ms) smooth ramp for key=3 and key=5 transitions,
+     * sanitizing key=3 out of the 0.32-0.34 high-freq black hole and 0.24/0.26 step when key3SafeAvoid=true.
+     */
+    private static void applyAacWithRamp(final Object impl, final ToneCraftConfig cfg, boolean forceAll) {
+        if (impl == null || cfg == null) return;
+        final float targetK3 = ToneCraftConfig.sanitizeKey3(cfg.aacTonalKey3, cfg.key3SafeAvoid);
+        final float targetK5 = cfg.aacBassKey5;
+        final float prevK3 = sAppliedKey3;
+        final float prevK5 = sAppliedKey5;
+
+        final int gen = sAacRampGen.incrementAndGet();
+        boolean needK3Ramp = !forceAll && !Float.isNaN(prevK3) && Math.abs(targetK3 - prevK3) > 0.015f;
+        boolean needK5Ramp = !forceAll && !Float.isNaN(prevK5) && Math.abs(targetK5 - prevK5) > 0.08f;
+
+        if (!needK3Ramp && !needK5Ramp) {
+            applyAacStep(impl, cfg, targetK3, targetK5, forceAll);
+            return;
+        }
+
+        // Apply non-ramped controls (key6/key2/key1) immediately, then interpolate key3/key5 over 110ms (5 x 22ms)
+        final int steps = 5;
+        final long stepDelayMs = 22L;
+        final float startK3 = Float.isNaN(prevK3) ? targetK3 : prevK3;
+        final float startK5 = Float.isNaN(prevK5) ? targetK5 : prevK5;
+        Handler h = rampHandler();
+        for (int s = 1; s <= steps; s++) {
+            final int stepIdx = s;
+            final float frac = (float) s / (float) steps;
+            float interpK3 = startK3 + (targetK3 - startK3) * frac;
+            // Never step through the 0.31-0.355 high-frequency black hole mid-ramp
+            if (cfg.key3SafeAvoid && interpK3 > 0.306f && interpK3 < 0.355f) {
+                interpK3 = (targetK3 >= 0.355f) ? 0.36f : 0.30f;
+            }
+            final float stepK3 = (s == steps) ? targetK3 : ToneCraftConfig.sanitizeKey3(interpK3, cfg.key3SafeAvoid);
+            final float stepK5 = (s == steps) ? targetK5 : (startK5 + (targetK5 - startK5) * frac);
+            h.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (sAacRampGen.get() != gen) return;
+                    applyAacStep(impl, cfg, stepK3, stepK5, false);
+                }
+            }, (stepIdx - 1) * stepDelayMs);
+        }
     }
 
     private static void applyAacInternal(Object impl, ToneCraftConfig cfg, boolean forceAll) {
+        float targetK3 = ToneCraftConfig.sanitizeKey3(cfg.aacTonalKey3, cfg.key3SafeAvoid);
+        applyAacStep(impl, cfg, targetK3, cfg.aacBassKey5, forceAll);
+    }
+
+    private static void applyAacStep(Object impl, ToneCraftConfig cfg, float targetK3, float targetK5, boolean forceAll) {
         if (impl == null || cfg == null) return;
         sInternalCall.set(Boolean.TRUE);
         try {
-            setNormVolField(impl, cfg.aacBassKey5);
-            String targetCfg = cfg.nearestConfigName();
+            setNormVolField(impl, targetK5);
+            String targetCfg = selectConfigWithHysteresis(targetK3, sAppliedCfgName);
             boolean cfgChanged = forceAll || !targetCfg.equals(sAppliedCfgName);
             if (cfgChanged && sMethodSetConfig != null) {
                 sMethodSetConfig.invoke(impl, targetCfg);
                 sAppliedCfgName = targetCfg;
-                // AAC_setConfig overwrites key=3 and key=5 internally, so mark them dirty
+                // AAC_setConfig overwrites key=3 and key=5 internally, so re-assert immediately in same lock
                 sAppliedKey3 = Float.NaN;
                 sAppliedKey5 = Float.NaN;
             }
             if (sMethodSetParam != null) {
-                if (!cfg.isExactSceneValue()
-                        && (forceAll || Float.isNaN(sAppliedKey3) || Math.abs(cfg.aacTonalKey3 - sAppliedKey3) > 1e-4f)) {
-                    sMethodSetParam.invoke(impl, 3, cfg.aacTonalKey3);
-                    sAppliedKey3 = cfg.aacTonalKey3;
+                boolean exactMatch = (ToneCraftConfig.PRESET_MUSIC.equals(targetCfg) && Math.abs(targetK3 - 0.10f) < 1e-4f)
+                        || (ToneCraftConfig.PRESET_MOVIE.equals(targetCfg) && Math.abs(targetK3 - 0.20f) < 1e-4f)
+                        || (ToneCraftConfig.PRESET_GAME.equals(targetCfg) && Math.abs(targetK3 - 0.30f) < 1e-4f)
+                        || (ToneCraftConfig.PRESET_SPEECH.equals(targetCfg) && Math.abs(targetK3 - 0.40f) < 1e-4f);
+                if ((!cfgChanged || !exactMatch)
+                        && (forceAll || Float.isNaN(sAppliedKey3) || Math.abs(targetK3 - sAppliedKey3) > 1e-4f)) {
+                    sMethodSetParam.invoke(impl, 3, targetK3);
+                    sAppliedKey3 = targetK3;
+                } else if (cfgChanged && exactMatch) {
+                    sAppliedKey3 = targetK3;
                 }
-                if (forceAll || Float.isNaN(sAppliedKey5) || Math.abs(cfg.aacBassKey5 - sAppliedKey5) > 1e-4f) {
-                    sMethodSetParam.invoke(impl, 5, cfg.aacBassKey5);
-                    sAppliedKey5 = cfg.aacBassKey5;
+                if (forceAll || Float.isNaN(sAppliedKey5) || Math.abs(targetK5 - sAppliedKey5) > 1e-4f) {
+                    sMethodSetParam.invoke(impl, 5, targetK5);
+                    sAppliedKey5 = targetK5;
                 }
                 if (forceAll || Float.isNaN(sAppliedKey2) || Math.abs(cfg.aacStereoKey2 - sAppliedKey2) > 1e-4f) {
                     sMethodSetParam.invoke(impl, 2, cfg.aacStereoKey2);
@@ -334,9 +435,62 @@ public final class SystemAudioHook {
                 }
             }
         } catch (Throwable t) {
-            HookLog.e("applyAacInternal error", t);
+            HookLog.e("applyAacStep error", t);
         } finally {
             sInternalCall.set(Boolean.FALSE);
+        }
+    }
+
+    /**
+     * P2: 120 ms (6 steps x 20 ms) PostEQ gain crossfade when toggling PostEQ or jumping > 1.5 dB,
+     * eliminating the +5.26 dB / -2.22 dB biquad swap transient spike measured in EXP-4A.
+     */
+    private static void applyDpWithFade(final ToneCraftConfig cfg, final boolean spk, boolean forceAll) {
+        final int gen = sDpRampGen.incrementAndGet();
+        boolean shouldEnable = spk && cfg.masterEnabled && cfg.dpEnabled;
+        if (!shouldEnable) {
+            sDpWasEnabled = false;
+            for (int i = 0; i < sAppliedPostEq.length; i++) sAppliedPostEq[i] = 0f;
+            sDpEngine.apply(cfg, false);
+            return;
+        }
+        final float[] targetGains = new float[ToneCraftConfig.POST_EQ_FREQS.length];
+        for (int i = 0; i < targetGains.length; i++) {
+            targetGains[i] = cfg.postEqEnabled ? cfg.postEqGains[i] : 0f;
+        }
+        final float[] startGains = new float[targetGains.length];
+        float maxDelta = 0f;
+        for (int i = 0; i < targetGains.length; i++) {
+            startGains[i] = sDpWasEnabled ? sAppliedPostEq[i] : 0f;
+            float d = Math.abs(targetGains[i] - startGains[i]);
+            if (d > maxDelta) maxDelta = d;
+        }
+        if (forceAll || maxDelta <= 1.5f) {
+            sDpEngine.apply(cfg, true, targetGains);
+            System.arraycopy(targetGains, 0, sAppliedPostEq, 0, targetGains.length);
+            sDpWasEnabled = true;
+            return;
+        }
+        // Apply non-PostEQ DP stages immediately with startGains, then fade PostEQ over 120ms (6 x 20ms)
+        sDpEngine.apply(cfg, true, startGains);
+        sDpWasEnabled = true;
+        final int steps = 6;
+        final long stepMs = 20L;
+        Handler h = rampHandler();
+        for (int s = 1; s <= steps; s++) {
+            final float frac = (float) s / (float) steps;
+            final float[] frame = new float[targetGains.length];
+            for (int i = 0; i < targetGains.length; i++) {
+                frame[i] = startGains[i] + (targetGains[i] - startGains[i]) * frac;
+            }
+            h.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (sDpRampGen.get() != gen) return;
+                    sDpEngine.updatePostEqGainsOnly(frame);
+                    System.arraycopy(frame, 0, sAppliedPostEq, 0, frame.length);
+                }
+            }, s * stepMs);
         }
     }
 
