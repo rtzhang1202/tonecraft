@@ -44,23 +44,38 @@ public final class AacDirectEngine {
             return true;
         }
         release();
+        AudioEffect fx = null;
         try {
+            // Check hidden setParameter BEFORE instantiating AudioEffect so we never leak
+            // a client handle or steal Effect ID 11 control from system_server on Android 17.
+            Method setP = AudioEffect.class.getDeclaredMethod("setParameter", byte[].class, byte[].class);
+            setP.setAccessible(true);
             Constructor<AudioEffect> ctor = AudioEffect.class.getDeclaredConstructor(
                     UUID.class, UUID.class, int.class, int.class);
             ctor.setAccessible(true);
-            AudioEffect fx = ctor.newInstance(EFFECT_TYPE_NULL, UUID_AAC, 0, 0);
-            Method setP = AudioEffect.class.getDeclaredMethod("setParameter", byte[].class, byte[].class);
-            setP.setAccessible(true);
+            fx = ctor.newInstance(EFFECT_TYPE_NULL, UUID_AAC, 0, 0);
+            if (!fx.hasControl()) {
+                fx.release();
+                fx = null;
+                mDirectAvailable = false;
+                mLastPath = "AudioManager 通道（Session 0 由 system_server 控制）";
+                Log.i(TAG, "Direct AudioEffect hasControl=false; released immediately to avoid contention");
+                return false;
+            }
             mEffect = fx;
             mSetParamMethod = setP;
             mEffectId = fx.getId();
-            mDirectAvailable = fx.hasControl();
-            mLastPath = mDirectAvailable
-                    ? ("Session 0 直连 (ID " + mEffectId + ")")
-                    : ("Session 0 只读 (ID " + mEffectId + ") -> 回退 AudioManager");
-            Log.i(TAG, "Direct AudioEffect connected: id=" + mEffectId + " hasControl=" + mDirectAvailable);
-            return mDirectAvailable;
+            mDirectAvailable = true;
+            mLastPath = "Session 0 直连 (ID " + mEffectId + ")";
+            Log.i(TAG, "Direct AudioEffect connected: id=" + mEffectId + " hasControl=true");
+            return true;
         } catch (Throwable t) {
+            if (fx != null) {
+                try {
+                    fx.release();
+                } catch (Throwable ignored) {
+                }
+            }
             mDirectAvailable = false;
             mLastPath = "AudioManager 通道（实时下发）";
             Log.i(TAG, "Direct AudioEffect restricted in app sandbox (" + t.getClass().getSimpleName()

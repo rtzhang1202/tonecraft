@@ -118,8 +118,12 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
 
         mCfg = loadInitialConfig();
-        mAacDirect.ensureDirectConnected();
         mHookActive = isSystemHookActive();
+        if (!mHookActive) {
+            mAacDirect.ensureDirectConnected();
+        } else {
+            mAacDirect.release();
+        }
 
         buildUi();
         setupEdgeToEdge();

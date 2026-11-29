@@ -284,11 +284,13 @@ public final class SystemAudioHook {
         }
 
         boolean spk = (impl == null) || (isSpeakerRoute(impl) && !isInCommunication(impl));
-        if (impl != null && cfg.masterEnabled && spk) {
+        boolean aacSent = false;
+        if (impl != null && cfg.masterEnabled) {
             applyAacInternal(impl, cfg, forceAll);
+            aacSent = true;
         }
         sDpEngine.apply(cfg, spk);
-        HookLog.report(ctx, "applied " + cfg.summaryLine() + " | DP=" + sDpEngine.getStatus());
+        HookLog.report(ctx, "applied " + cfg.summaryLine() + " | aac=" + aacSent + " spk=" + spk + " DP=" + sDpEngine.getStatus());
     }
 
     private static void applyAacInternal(Object impl, ToneCraftConfig cfg, boolean forceAll) {
@@ -346,15 +348,26 @@ public final class SystemAudioHook {
         }
     }
 
+    private static final int NON_SPEAKER_HEADSET_MASK =
+            0x4 | 0x8 | 0x80 | 0x100 | 0x200 | 0x4000 | 0x4000000 | 0x20000000;
+
     private static boolean isSpeakerRoute(Object impl) {
         if (impl == null || sFieldAudioService == null) return true;
         try {
             Object audioSvc = sFieldAudioService.get(impl);
             if (audioSvc == null) return true;
-            Method getDev = audioSvc.getClass().getMethod("getDeviceForStream", int.class);
+            Method getDev;
+            try {
+                getDev = audioSvc.getClass().getDeclaredMethod("getDeviceForStream", int.class);
+            } catch (Throwable ignored) {
+                getDev = audioSvc.getClass().getMethod("getDeviceForStream", int.class);
+            }
+            getDev.setAccessible(true);
             Object r = getDev.invoke(audioSvc, 3);
             if (r instanceof Integer) {
-                return ((Integer) r) == DEVICE_OUT_SPEAKER;
+                int dev = (Integer) r;
+                if (dev == 0 || (dev & DEVICE_OUT_SPEAKER) != 0) return true;
+                return (dev & NON_SPEAKER_HEADSET_MASK) == 0;
             }
         } catch (Throwable ignored) {
         }
