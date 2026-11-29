@@ -37,7 +37,7 @@ public final class ConfigBridge {
 
     private static final int RECEIVER_EXPORTED_FLAG = 0x2;
 
-    private static volatile ToneCraftConfig sConfig = ToneCraftConfig.createFactoryDefault();
+    private static volatile ToneCraftConfig sConfig = ToneCraftConfig.createDefaultEnhanced();
     private static volatile Context sSystemContext;
     private static volatile OnConfigUpdated sListener;
     private static final AtomicBoolean sLoaded = new AtomicBoolean(false);
@@ -109,7 +109,8 @@ public final class ConfigBridge {
         try {
             File f = new File(ToneCraftConfig.SYSTEM_CONFIG_PATH);
             if (!f.exists() || !f.isFile() || f.length() <= 0) {
-                HookLog.i("cold start: " + ToneCraftConfig.SYSTEM_CONFIG_PATH + " not found, using factory passthrough");
+                sConfig = ToneCraftConfig.createDefaultEnhanced();
+                HookLog.i("cold start: " + ToneCraftConfig.SYSTEM_CONFIG_PATH + " not found, using default enhanced preset -> " + sConfig.summaryLine());
                 return;
             }
             String json = readFileUtf8(f);
@@ -117,8 +118,8 @@ public final class ConfigBridge {
             sConfig = parsed;
             HookLog.i("cold start: loaded " + ToneCraftConfig.SYSTEM_CONFIG_PATH + " -> " + parsed.summaryLine());
         } catch (Throwable t) {
-            HookLog.e("cold start load failed, falling back to factory default", t);
-            sConfig = ToneCraftConfig.createFactoryDefault();
+            HookLog.e("cold start load failed, falling back to default enhanced preset", t);
+            sConfig = ToneCraftConfig.createDefaultEnhanced();
         }
     }
 
@@ -150,9 +151,19 @@ public final class ConfigBridge {
                         }
                         boolean reset = intent.getBooleanExtra(ToneCraftConfig.EXTRA_RESET_FACTORY, false);
                         String json = intent.getStringExtra(ToneCraftConfig.EXTRA_CONFIG_JSON);
-                        ToneCraftConfig parsed = reset
-                                ? ToneCraftConfig.createFactoryDefault()
-                                : ToneCraftConfig.fromJsonString(json);
+                        ToneCraftConfig parsed;
+                        if (reset) {
+                            parsed = ToneCraftConfig.createFactoryDefault();
+                            // Preserve user-saved named presets across factory sound reset
+                            if (json != null && json.trim().startsWith("{")) {
+                                ToneCraftConfig incoming = ToneCraftConfig.fromJsonString(json);
+                                parsed.copyPresetsFrom(incoming);
+                            } else if (sConfig != null) {
+                                parsed.copyPresetsFrom(sConfig);
+                            }
+                        } else {
+                            parsed = ToneCraftConfig.fromJsonString(json);
+                        }
                         applyIncomingConfig(context, parsed, reset);
                     } catch (Throwable t) {
                         HookLog.e("CONFIG_UPDATE onReceive error", t);

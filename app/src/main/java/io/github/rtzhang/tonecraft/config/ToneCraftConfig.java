@@ -1,19 +1,28 @@
 package io.github.rtzhang.tonecraft.config;
 
+import android.content.Context;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 /**
- * ToneCraft full parameter configuration (AAC/Dirac native + AOSP Session 0 DynamicsProcessing).
+ * ToneCraft full parameter configuration (AAC/Dirac native + AOSP Session 0 DynamicsProcessing)
+ * with built-in "默认增强音效" preset and user-named presets (schema v2, backward-compatible with v1).
  * Persisted atomically to /data/system/tonecraft.json (system_server) and app filesDir/tonecraft.json.
  */
 public final class ToneCraftConfig {
 
-    public static final int SCHEMA_VERSION = 1;
+    public static final int SCHEMA_VERSION = 2;
     public static final String SYSTEM_CONFIG_PATH = "/data/system/tonecraft.json";
     public static final String APP_CONFIG_FILENAME = "tonecraft.json";
+    public static final String ASSET_DEFAULT_ENHANCED = "default_enhanced.json";
 
     public static final String ACTION_CONFIG_UPDATE = "io.github.rtzhang.tonecraft.CONFIG_UPDATE";
     public static final String EXTRA_CONFIG_JSON = "config_json";
@@ -24,6 +33,10 @@ public final class ToneCraftConfig {
     public static final String SETTINGS_STATE_KEY = "tonecraft_active_json";
     public static final String SETTINGS_STATUS_KEY = "tonecraft_hook_status";
 
+    public static final String PRESET_DEFAULT_ENHANCED = "DEFAULT_ENHANCED";
+    public static final String PRESET_DEFAULT_ENHANCED_LABEL = "默认增强音效";
+    public static final String PRESET_FACTORY = "FACTORY";
+    public static final String PRESET_FACTORY_LABEL = "出厂原声";
     public static final String PRESET_CUSTOM = "CUSTOM";
     public static final String PRESET_MUSIC = "MUSIC";
     public static final String PRESET_MOVIE = "MOVIE";
@@ -126,15 +139,61 @@ public final class ToneCraftConfig {
         }
     }
 
+    /** User-saved named preset stored in tonecraft.json ("presets" array, schema v2). */
+    public static final class UserPreset {
+        public String id;
+        public String name;
+        public long createdAtMs;
+        public ToneCraftConfig snapshot;
+
+        public UserPreset(String id, String name, long createdAtMs, ToneCraftConfig snapshot) {
+            this.id = id;
+            this.name = name;
+            this.createdAtMs = createdAtMs;
+            this.snapshot = snapshot;
+        }
+
+        public JSONObject toJson() throws Exception {
+            JSONObject o = new JSONObject();
+            o.put("id", id);
+            o.put("name", name);
+            o.put("createdAtMs", createdAtMs);
+            o.put("params", snapshot.toParamsJsonObject());
+            return o;
+        }
+
+        public static UserPreset fromJson(JSONObject o) {
+            if (o == null) return null;
+            String name = o.optString("name", "").trim();
+            if (name.isEmpty()) return null;
+            String id = o.optString("id", "").trim();
+            if (id.isEmpty()) {
+                id = "USER_" + o.optLong("createdAtMs", System.currentTimeMillis());
+            }
+            long ts = o.optLong("createdAtMs", 0L);
+            JSONObject paramsObj = o.optJSONObject("params");
+            ToneCraftConfig snap = (paramsObj != null)
+                    ? ToneCraftConfig.fromParamsJsonObject(paramsObj)
+                    : ToneCraftConfig.createDefaultEnhanced();
+            snap.activePreset = id;
+            return new UserPreset(id, name, ts, snap);
+        }
+
+        public UserPreset copy() {
+            ToneCraftConfig snapCopy = snapshot != null ? snapshot.copyWithoutPresets() : createDefaultEnhanced();
+            return new UserPreset(id, name, createdAtMs, snapCopy);
+        }
+    }
+
     // Master control
     public boolean masterEnabled = false;
     public boolean overrideGuard = false;
-    public String activePreset = PRESET_MUSIC;
+    public String activePreset = PRESET_DEFAULT_ENHANCED;
 
     // AAC / Dirac Native Engine (Effect ID 11)
     public boolean aacEnableKey6 = true;
-    public float aacBassKey5 = -0.125f;       // [-1.0, +1.0], -1.0 = +8dB@100-200Hz
-    public float aacTonalKey3 = 0.10f;        // [0.10, 0.40] continuous (0.1/0.2/0.3/0.4)
+    public float aacBassKey5 = -0.60f;        // [-1.0, +1.0], -1.0 = +8dB@100-200Hz
+    public float aacTonalKey3 = 0.29f;        // [0.10, 0.40] continuous (0.1/0.2/0.3/0.4)
     public float aacStereoKey2 = 0.00f;       // [-1.0, +1.0] (unmapped on Phone 3 speaker)
     public float aacRotationKey1 = 0.00f;     // [-1.0, +1.0] (unmapped on Phone 3 speaker)
 
@@ -164,13 +223,73 @@ public final class ToneCraftConfig {
 
     public long updatedAtMs = 0L;
 
+    // Schema v2: user-named presets persisted alongside active config
+    public final List<UserPreset> presets = new ArrayList<>();
+
+    /**
+     * Built-in "默认增强音效" (user-tuned baseline; matches assets/default_enhanced.json).
+     * Used as fresh-install default and "恢复默认" target.
+     */
+    public static ToneCraftConfig createDefaultEnhanced() {
+        ToneCraftConfig c = new ToneCraftConfig();
+        c.masterEnabled = true;
+        c.overrideGuard = true;
+        c.activePreset = PRESET_DEFAULT_ENHANCED;
+        c.aacEnableKey6 = true;
+        c.aacBassKey5 = -0.60f;
+        c.aacTonalKey3 = 0.29f;
+        c.aacStereoKey2 = 0.00f;
+        c.aacRotationKey1 = 0.00f;
+        c.dpEnabled = true;
+        c.dpInputGainDb = 0.0f;
+        c.preEqEnabled = false;
+        c.preEqGains = new float[]{0f, 0f, 0f, 0f, 0f};
+        c.mbcEnabled = false;
+        c.mbcBands = new MbcBandConfig[]{
+                new MbcBandConfig(MBC_CUTOFFS[0]),
+                new MbcBandConfig(MBC_CUTOFFS[1]),
+                new MbcBandConfig(MBC_CUTOFFS[2])
+        };
+        c.postEqEnabled = true;
+        c.postEqGains = new float[]{2.5f, 4.5f, 6.5f, 0f, -4.0f, -2.5f, -0.5f, 0f, 0f, 0f};
+        c.limiterEnabled = true;
+        c.limiterThresholdDb = -1.5f;
+        c.limiterRatio = 10.0f;
+        c.limiterAttackMs = 2.0f;
+        c.limiterReleaseMs = 60.0f;
+        c.limiterPostGainDb = 0.0f;
+        c.updatedAtMs = System.currentTimeMillis();
+        c.clampAll();
+        return c;
+    }
+
+    /** Load built-in "默认增强音效" from APK assets/default_enhanced.json with safe fallback. */
+    public static ToneCraftConfig loadDefaultEnhancedFromAssets(Context ctx) {
+        if (ctx != null) {
+            try (InputStream is = ctx.getAssets().open(ASSET_DEFAULT_ENHANCED);
+                 ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+                byte[] buf = new byte[2048];
+                int n;
+                while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
+                String json = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+                ToneCraftConfig parsed = fromJsonString(json);
+                parsed.activePreset = PRESET_DEFAULT_ENHANCED;
+                parsed.updatedAtMs = System.currentTimeMillis();
+                return parsed;
+            } catch (Throwable ignored) {
+            }
+        }
+        return createDefaultEnhanced();
+    }
+
+    /** Built-in "出厂原声" preset (key=5=-1.0 / MUSIC / DP off / system vol-linked). */
     public static ToneCraftConfig createFactoryDefault() {
         ToneCraftConfig c = new ToneCraftConfig();
         c.masterEnabled = false;
         c.overrideGuard = false;
-        c.activePreset = PRESET_MUSIC;
+        c.activePreset = PRESET_FACTORY;
         c.aacEnableKey6 = true;
-        c.aacBassKey5 = 0.00f;
+        c.aacBassKey5 = -1.00f;
         c.aacTonalKey3 = 0.10f;
         c.aacStereoKey2 = 0.00f;
         c.aacRotationKey1 = 0.00f;
@@ -187,6 +306,133 @@ public final class ToneCraftConfig {
         c.limiterPostGainDb = 0.0f;
         c.updatedAtMs = System.currentTimeMillis();
         return c;
+    }
+
+    /** Copy all audio parameters from src into this config while preserving this.presets. */
+    public void copyParamsFrom(ToneCraftConfig src) {
+        if (src == null) return;
+        this.masterEnabled = src.masterEnabled;
+        this.overrideGuard = src.overrideGuard;
+        this.activePreset = src.activePreset;
+        this.aacEnableKey6 = src.aacEnableKey6;
+        this.aacBassKey5 = src.aacBassKey5;
+        this.aacTonalKey3 = src.aacTonalKey3;
+        this.aacStereoKey2 = src.aacStereoKey2;
+        this.aacRotationKey1 = src.aacRotationKey1;
+        this.dpEnabled = src.dpEnabled;
+        this.dpInputGainDb = src.dpInputGainDb;
+        this.preEqEnabled = src.preEqEnabled;
+        System.arraycopy(src.preEqGains, 0, this.preEqGains, 0,
+                Math.min(src.preEqGains.length, this.preEqGains.length));
+        this.mbcEnabled = src.mbcEnabled;
+        for (int i = 0; i < Math.min(src.mbcBands.length, this.mbcBands.length); i++) {
+            this.mbcBands[i] = src.mbcBands[i].copy();
+        }
+        this.postEqEnabled = src.postEqEnabled;
+        System.arraycopy(src.postEqGains, 0, this.postEqGains, 0,
+                Math.min(src.postEqGains.length, this.postEqGains.length));
+        this.limiterEnabled = src.limiterEnabled;
+        this.limiterThresholdDb = src.limiterThresholdDb;
+        this.limiterRatio = src.limiterRatio;
+        this.limiterAttackMs = src.limiterAttackMs;
+        this.limiterReleaseMs = src.limiterReleaseMs;
+        this.limiterPostGainDb = src.limiterPostGainDb;
+        this.updatedAtMs = System.currentTimeMillis();
+        clampAll();
+    }
+
+    public void copyPresetsFrom(ToneCraftConfig src) {
+        this.presets.clear();
+        if (src == null) return;
+        for (UserPreset up : src.presets) {
+            if (up != null) this.presets.add(up.copy());
+        }
+    }
+
+    /** Save or update a named user preset from current audio parameters. */
+    public UserPreset saveUserPreset(String rawName) {
+        String name = rawName == null ? "" : rawName.trim();
+        if (name.isEmpty()) return null;
+        if (name.length() > 24) name = name.substring(0, 24);
+        long now = System.currentTimeMillis();
+        ToneCraftConfig snap = copyWithoutPresets();
+        snap.masterEnabled = true;
+        // Replace existing preset with same name if present
+        for (int i = 0; i < presets.size(); i++) {
+            if (name.equals(presets.get(i).name)) {
+                UserPreset updated = new UserPreset(presets.get(i).id, name, now, snap);
+                snap.activePreset = updated.id;
+                presets.set(i, updated);
+                this.activePreset = updated.id;
+                this.updatedAtMs = now;
+                return updated;
+            }
+        }
+        String id = "USER_" + now;
+        snap.activePreset = id;
+        UserPreset created = new UserPreset(id, name, now, snap);
+        presets.add(created);
+        this.activePreset = id;
+        this.updatedAtMs = now;
+        return created;
+    }
+
+    public boolean deleteUserPreset(String id) {
+        if (id == null) return false;
+        for (int i = 0; i < presets.size(); i++) {
+            if (id.equals(presets.get(i).id)) {
+                presets.remove(i);
+                if (id.equals(this.activePreset)) {
+                    this.activePreset = PRESET_CUSTOM;
+                }
+                this.updatedAtMs = System.currentTimeMillis();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public UserPreset findUserPreset(String id) {
+        if (id == null) return null;
+        for (UserPreset up : presets) {
+            if (id.equals(up.id)) return up;
+        }
+        return null;
+    }
+
+    /** Concise Chinese parameter summary for Save Preset dialog. */
+    public String humanParamSummary() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(String.format(Locale.US, "低音 key=5：%+.2f   音色 key=3：%.2f", aacBassKey5, aacTonalKey3));
+        sb.append("\nAAC 引擎：").append(aacEnableKey6 ? "开" : "关")
+                .append("   防覆写：").append(overrideGuard ? "开" : "关");
+        sb.append("\n动态处理 DP：").append(dpEnabled ? "开" : "关");
+        if (dpEnabled) {
+            sb.append("（");
+            List<String> parts = new ArrayList<>();
+            if (Math.abs(dpInputGainDb) > 0.05f) {
+                parts.add(String.format(Locale.US, "输入 %+.1fdB", dpInputGainDb));
+            }
+            if (preEqEnabled) parts.add("PreEQ");
+            if (mbcEnabled) parts.add("MBC");
+            if (postEqEnabled) {
+                parts.add(String.format(Locale.US, "PostEQ %+.1f/%+.1f/%+.1f…",
+                        postEqGains[0], postEqGains[1], postEqGains[2]));
+            }
+            if (limiterEnabled) {
+                parts.add(String.format(Locale.US, "限幅 %.1fdB", limiterThresholdDb));
+            }
+            if (parts.isEmpty()) {
+                sb.append("直通");
+            } else {
+                for (int i = 0; i < parts.size(); i++) {
+                    if (i > 0) sb.append(" · ");
+                    sb.append(parts.get(i));
+                }
+            }
+            sb.append("）");
+        }
+        return sb.toString();
     }
 
     /** Apply one of the 4 official AAC scenes (key=3) + tuned key=5 bass pairing. */
@@ -258,105 +504,136 @@ public final class ToneCraftConfig {
         try {
             return fromJsonString(toJsonString(0));
         } catch (Throwable t) {
-            return createFactoryDefault();
+            return createDefaultEnhanced();
         }
+    }
+
+    public ToneCraftConfig copyWithoutPresets() {
+        ToneCraftConfig c = new ToneCraftConfig();
+        c.copyParamsFrom(this);
+        return c;
     }
 
     public String summaryLine() {
         return String.format(Locale.US,
-                "master=%s guard=%s preset=%s k6=%s k5=%.2f k3=%.2f k2=%.2f dp=%s(pre=%s mbc=%s post=%s lim=%s)",
+                "master=%s guard=%s preset=%s k6=%s k5=%.2f k3=%.2f k2=%.2f dp=%s(pre=%s mbc=%s post=%s lim=%s) userPresets=%d",
                 masterEnabled, overrideGuard, activePreset, aacEnableKey6,
                 aacBassKey5, aacTonalKey3, aacStereoKey2,
-                dpEnabled, preEqEnabled, mbcEnabled, postEqEnabled, limiterEnabled);
+                dpEnabled, preEqEnabled, mbcEnabled, postEqEnabled, limiterEnabled, presets.size());
+    }
+
+    private JSONObject toParamsJsonObject() throws Exception {
+        clampAll();
+        JSONObject o = new JSONObject();
+        o.put("masterEnabled", masterEnabled);
+        o.put("overrideGuard", overrideGuard);
+        o.put("activePreset", activePreset);
+        o.put("aacEnableKey6", aacEnableKey6);
+        o.put("aacBassKey5", round3(aacBassKey5));
+        o.put("aacTonalKey3", round3(aacTonalKey3));
+        o.put("aacStereoKey2", round3(aacStereoKey2));
+        o.put("aacRotationKey1", round3(aacRotationKey1));
+        o.put("dpEnabled", dpEnabled);
+        o.put("dpInputGainDb", round2(dpInputGainDb));
+        o.put("preEqEnabled", preEqEnabled);
+        JSONArray preArr = new JSONArray();
+        for (float g : preEqGains) preArr.put(round2(g));
+        o.put("preEqGains", preArr);
+        o.put("mbcEnabled", mbcEnabled);
+        JSONArray mbcArr = new JSONArray();
+        for (MbcBandConfig b : mbcBands) mbcArr.put(b.toJson());
+        o.put("mbcBands", mbcArr);
+        o.put("postEqEnabled", postEqEnabled);
+        JSONArray postArr = new JSONArray();
+        for (float g : postEqGains) postArr.put(round2(g));
+        o.put("postEqGains", postArr);
+        o.put("limiterEnabled", limiterEnabled);
+        o.put("limiterThresholdDb", round2(limiterThresholdDb));
+        o.put("limiterRatio", round2(limiterRatio));
+        o.put("limiterAttackMs", round2(limiterAttackMs));
+        o.put("limiterReleaseMs", round2(limiterReleaseMs));
+        o.put("limiterPostGainDb", round2(limiterPostGainDb));
+        return o;
     }
 
     public String toJsonString(int indent) {
         try {
-            clampAll();
-            JSONObject o = new JSONObject();
+            JSONObject o = toParamsJsonObject();
             o.put("schema", SCHEMA_VERSION);
-            o.put("masterEnabled", masterEnabled);
-            o.put("overrideGuard", overrideGuard);
-            o.put("activePreset", activePreset);
-            o.put("aacEnableKey6", aacEnableKey6);
-            o.put("aacBassKey5", round3(aacBassKey5));
-            o.put("aacTonalKey3", round3(aacTonalKey3));
-            o.put("aacStereoKey2", round3(aacStereoKey2));
-            o.put("aacRotationKey1", round3(aacRotationKey1));
-            o.put("dpEnabled", dpEnabled);
-            o.put("dpInputGainDb", round2(dpInputGainDb));
-            o.put("preEqEnabled", preEqEnabled);
-            JSONArray preArr = new JSONArray();
-            for (float g : preEqGains) preArr.put(round2(g));
-            o.put("preEqGains", preArr);
-            o.put("mbcEnabled", mbcEnabled);
-            JSONArray mbcArr = new JSONArray();
-            for (MbcBandConfig b : mbcBands) mbcArr.put(b.toJson());
-            o.put("mbcBands", mbcArr);
-            o.put("postEqEnabled", postEqEnabled);
-            JSONArray postArr = new JSONArray();
-            for (float g : postEqGains) postArr.put(round2(g));
-            o.put("postEqGains", postArr);
-            o.put("limiterEnabled", limiterEnabled);
-            o.put("limiterThresholdDb", round2(limiterThresholdDb));
-            o.put("limiterRatio", round2(limiterRatio));
-            o.put("limiterAttackMs", round2(limiterAttackMs));
-            o.put("limiterReleaseMs", round2(limiterReleaseMs));
-            o.put("limiterPostGainDb", round2(limiterPostGainDb));
             o.put("updatedAtMs", updatedAtMs);
+            JSONArray presetArr = new JSONArray();
+            for (UserPreset up : presets) {
+                if (up != null) presetArr.put(up.toJson());
+            }
+            o.put("presets", presetArr);
             return indent > 0 ? o.toString(indent) : o.toString();
         } catch (Throwable t) {
             return "{}";
         }
     }
 
-    public static ToneCraftConfig fromJsonString(String json) {
+    private static ToneCraftConfig fromParamsJsonObject(JSONObject o) {
         ToneCraftConfig c = createFactoryDefault();
-        if (json == null || json.trim().isEmpty()) return c;
+        if (o == null) return c;
+        c.masterEnabled = o.optBoolean("masterEnabled", false);
+        c.overrideGuard = o.optBoolean("overrideGuard", false);
+        c.activePreset = o.optString("activePreset", PRESET_CUSTOM);
+        c.aacEnableKey6 = o.optBoolean("aacEnableKey6", true);
+        c.aacBassKey5 = (float) o.optDouble("aacBassKey5", 0.0);
+        c.aacTonalKey3 = (float) o.optDouble("aacTonalKey3", 0.10);
+        c.aacStereoKey2 = (float) o.optDouble("aacStereoKey2", 0.0);
+        c.aacRotationKey1 = (float) o.optDouble("aacRotationKey1", 0.0);
+        c.dpEnabled = o.optBoolean("dpEnabled", false);
+        c.dpInputGainDb = (float) o.optDouble("dpInputGainDb", 0.0);
+        c.preEqEnabled = o.optBoolean("preEqEnabled", false);
+        JSONArray preArr = o.optJSONArray("preEqGains");
+        if (preArr != null) {
+            for (int i = 0; i < Math.min(preArr.length(), c.preEqGains.length); i++) {
+                c.preEqGains[i] = (float) preArr.optDouble(i, 0.0);
+            }
+        }
+        c.mbcEnabled = o.optBoolean("mbcEnabled", false);
+        JSONArray mbcArr = o.optJSONArray("mbcBands");
+        if (mbcArr != null) {
+            for (int i = 0; i < Math.min(mbcArr.length(), c.mbcBands.length); i++) {
+                c.mbcBands[i] = MbcBandConfig.fromJson(mbcArr.optJSONObject(i), MBC_CUTOFFS[i]);
+            }
+        }
+        c.postEqEnabled = o.optBoolean("postEqEnabled", false);
+        JSONArray postArr = o.optJSONArray("postEqGains");
+        if (postArr != null) {
+            for (int i = 0; i < Math.min(postArr.length(), c.postEqGains.length); i++) {
+                c.postEqGains[i] = (float) postArr.optDouble(i, 0.0);
+            }
+        }
+        c.limiterEnabled = o.optBoolean("limiterEnabled", true);
+        c.limiterThresholdDb = (float) o.optDouble("limiterThresholdDb", -1.5);
+        c.limiterRatio = (float) o.optDouble("limiterRatio", 10.0);
+        c.limiterAttackMs = (float) o.optDouble("limiterAttackMs", 2.0);
+        c.limiterReleaseMs = (float) o.optDouble("limiterReleaseMs", 60.0);
+        c.limiterPostGainDb = (float) o.optDouble("limiterPostGainDb", 0.0);
+        c.clampAll();
+        return c;
+    }
+
+    public static ToneCraftConfig fromJsonString(String json) {
+        if (json == null || json.trim().isEmpty()) return createDefaultEnhanced();
         try {
             JSONObject o = new JSONObject(json);
-            c.masterEnabled = o.optBoolean("masterEnabled", false);
-            c.overrideGuard = o.optBoolean("overrideGuard", false);
-            c.activePreset = o.optString("activePreset", PRESET_MUSIC);
-            c.aacEnableKey6 = o.optBoolean("aacEnableKey6", true);
-            c.aacBassKey5 = (float) o.optDouble("aacBassKey5", 0.0);
-            c.aacTonalKey3 = (float) o.optDouble("aacTonalKey3", 0.10);
-            c.aacStereoKey2 = (float) o.optDouble("aacStereoKey2", 0.0);
-            c.aacRotationKey1 = (float) o.optDouble("aacRotationKey1", 0.0);
-            c.dpEnabled = o.optBoolean("dpEnabled", false);
-            c.dpInputGainDb = (float) o.optDouble("dpInputGainDb", 0.0);
-            c.preEqEnabled = o.optBoolean("preEqEnabled", false);
-            JSONArray preArr = o.optJSONArray("preEqGains");
-            if (preArr != null) {
-                for (int i = 0; i < Math.min(preArr.length(), c.preEqGains.length); i++) {
-                    c.preEqGains[i] = (float) preArr.optDouble(i, 0.0);
-                }
-            }
-            c.mbcEnabled = o.optBoolean("mbcEnabled", false);
-            JSONArray mbcArr = o.optJSONArray("mbcBands");
-            if (mbcArr != null) {
-                for (int i = 0; i < Math.min(mbcArr.length(), c.mbcBands.length); i++) {
-                    c.mbcBands[i] = MbcBandConfig.fromJson(mbcArr.optJSONObject(i), MBC_CUTOFFS[i]);
-                }
-            }
-            c.postEqEnabled = o.optBoolean("postEqEnabled", false);
-            JSONArray postArr = o.optJSONArray("postEqGains");
-            if (postArr != null) {
-                for (int i = 0; i < Math.min(postArr.length(), c.postEqGains.length); i++) {
-                    c.postEqGains[i] = (float) postArr.optDouble(i, 0.0);
-                }
-            }
-            c.limiterEnabled = o.optBoolean("limiterEnabled", true);
-            c.limiterThresholdDb = (float) o.optDouble("limiterThresholdDb", -1.5);
-            c.limiterRatio = (float) o.optDouble("limiterRatio", 10.0);
-            c.limiterAttackMs = (float) o.optDouble("limiterAttackMs", 2.0);
-            c.limiterReleaseMs = (float) o.optDouble("limiterReleaseMs", 60.0);
-            c.limiterPostGainDb = (float) o.optDouble("limiterPostGainDb", 0.0);
+            ToneCraftConfig c = fromParamsJsonObject(o);
             c.updatedAtMs = o.optLong("updatedAtMs", 0L);
+            JSONArray presetArr = o.optJSONArray("presets");
+            if (presetArr != null) {
+                for (int i = 0; i < presetArr.length(); i++) {
+                    UserPreset up = UserPreset.fromJson(presetArr.optJSONObject(i));
+                    if (up != null) c.presets.add(up);
+                }
+            }
             c.clampAll();
+            return c;
         } catch (Throwable ignored) {
+            return createDefaultEnhanced();
         }
-        return c;
     }
 
     public static float clampF(float v, float lo, float hi) {

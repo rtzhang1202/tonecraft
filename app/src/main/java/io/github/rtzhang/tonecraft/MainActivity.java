@@ -6,6 +6,8 @@ import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.text.InputFilter;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -13,6 +15,8 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.EditText;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -80,10 +84,8 @@ public class MainActivity extends Activity {
     private ParamRowBuilder.SwitchRow mKey6Switch;
     private ParamRowBuilder.SwitchRow mGuardSwitch;
 
-    private TextView mChipMusic;
-    private TextView mChipMovie;
-    private TextView mChipGame;
-    private TextView mChipSpeech;
+    private HorizontalScrollView mPresetScroll;
+    private LinearLayout mPresetChipRow;
 
     private ParamRowBuilder.SwitchRow mDpSwitch;
     private ParamRowBuilder.SliderRow mInputGainRow;
@@ -235,7 +237,7 @@ public class MainActivity extends Activity {
                 new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        performFactoryReset();
+                        performRestoreDefaultEnhanced();
                     }
                 });
         topBar.addView(resetBtn);
@@ -274,8 +276,8 @@ public class MainActivity extends Activity {
                 });
         heroCard.addView(mBassKey5Row.root);
 
-        // 4 Scene Preset Chips (音乐 / 影院 / 游戏 / 语音)
-        TextView presetTitle = UiTheme.makeText(this, "场景预设（联动 key=3 四档 + 低音优化）",
+        // Scrollable Preset Chip Row (默认增强音效 / 用户自定义预设 / 音乐·影院·游戏·语音 / 出厂原声 / ＋保存)
+        TextView presetTitle = UiTheme.makeText(this, "预设方案（左右滑动 · 长按自定义预设可删除）",
                 12, true, p.onSurfaceVariant);
         LinearLayout.LayoutParams ptLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -283,13 +285,16 @@ public class MainActivity extends Activity {
         ptLp.bottomMargin = UiTheme.dp(this, 6);
         heroCard.addView(presetTitle, ptLp);
 
-        LinearLayout chipRow = new LinearLayout(this);
-        chipRow.setOrientation(LinearLayout.HORIZONTAL);
-        mChipMusic = addWeightedChip(chipRow, "音乐", ToneCraftConfig.PRESET_MUSIC, false);
-        mChipMovie = addWeightedChip(chipRow, "影院", ToneCraftConfig.PRESET_MOVIE, true);
-        mChipGame = addWeightedChip(chipRow, "游戏", ToneCraftConfig.PRESET_GAME, true);
-        mChipSpeech = addWeightedChip(chipRow, "语音", ToneCraftConfig.PRESET_SPEECH, true);
-        heroCard.addView(chipRow);
+        mPresetScroll = new HorizontalScrollView(this);
+        mPresetScroll.setHorizontalScrollBarEnabled(false);
+        mPresetScroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        mPresetChipRow = new LinearLayout(this);
+        mPresetChipRow.setOrientation(LinearLayout.HORIZONTAL);
+        mPresetChipRow.setGravity(Gravity.CENTER_VERTICAL);
+        mPresetScroll.addView(mPresetChipRow, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        heroCard.addView(mPresetScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(heroCard);
 
         // 3. AAC / Dirac 原生引擎卡片
@@ -703,24 +708,240 @@ public class MainActivity extends Activity {
         setContentView(outer);
     }
 
-    private TextView addWeightedChip(LinearLayout row, String label, final String presetKey, boolean leftGap) {
-        TextView chip = UiTheme.makePresetChip(this, label, false, new View.OnClickListener() {
+    private void rebuildPresetChips() {
+        if (mPresetChipRow == null) return;
+        mPresetChipRow.removeAllViews();
+        final int gap = UiTheme.dp(this, 8);
+        final int padH = UiTheme.dp(this, 14);
+        final int padV = UiTheme.dp(this, 8);
+
+        // 1. 内置「默认增强音效」
+        addScrollablePresetChip(
+                ToneCraftConfig.PRESET_DEFAULT_ENHANCED_LABEL,
+                ToneCraftConfig.PRESET_DEFAULT_ENHANCED.equals(mCfg.activePreset),
+                false, padH, padV, gap,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        performRestoreDefaultEnhanced();
+                    }
+                }, null);
+
+        // 2. 用户自定义命名预设（点击加载 / 长按删除）
+        for (int i = 0; i < mCfg.presets.size(); i++) {
+            final ToneCraftConfig.UserPreset up = mCfg.presets.get(i);
+            if (up == null) continue;
+            addScrollablePresetChip(
+                    up.name,
+                    up.id.equals(mCfg.activePreset),
+                    true, padH, padV, gap,
+                    new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            applyUserPreset(up);
+                        }
+                    },
+                    new View.OnLongClickListener() {
+                        @Override
+                        public boolean onLongClick(View v) {
+                            showDeletePresetDialog(up);
+                            return true;
+                        }
+                    });
+        }
+
+        // 3. 原厂四档场景预设（音乐 / 影院 / 游戏 / 语音）
+        final String[][] scenes = new String[][]{
+                {"音乐", ToneCraftConfig.PRESET_MUSIC},
+                {"影院", ToneCraftConfig.PRESET_MOVIE},
+                {"游戏", ToneCraftConfig.PRESET_GAME},
+                {"语音", ToneCraftConfig.PRESET_SPEECH}
+        };
+        for (final String[] sc : scenes) {
+            addScrollablePresetChip(
+                    sc[0],
+                    sc[1].equals(mCfg.activePreset),
+                    true, padH, padV, gap,
+                    new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            applyScenePresetFromUi(sc[1]);
+                        }
+                    }, null);
+        }
+
+        // 4. 内置「出厂原声」（key=5=-1.0 / MUSIC / DP 关）
+        addScrollablePresetChip(
+                ToneCraftConfig.PRESET_FACTORY_LABEL,
+                ToneCraftConfig.PRESET_FACTORY.equals(mCfg.activePreset),
+                true, padH, padV, gap,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        applyFactoryStockPreset();
+                    }
+                }, null);
+
+        // 5. 行尾「＋保存」按钮（弹出 M3 命名保存对话框）
+        TextView saveChip = UiTheme.makeActionChip(this, "＋ 保存", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                mCfg.applyScenePreset(presetKey);
-                syncUiFromConfig();
-                if (mAacDirect.isDirectAvailable() || !mHookActive) {
-                    mAacDirect.setConfig(MainActivity.this, presetKey);
-                    mAacDirect.setParam(MainActivity.this, 5, mCfg.aacBassKey5);
-                    mAacDirect.setParam(MainActivity.this, 6, 1.0f);
-                }
-                dispatchFullConfig(true);
+                showSavePresetDialog();
             }
         });
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        if (leftGap) lp.leftMargin = UiTheme.dp(this, 6);
-        row.addView(chip, lp);
-        return chip;
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sLp.leftMargin = gap;
+        mPresetChipRow.addView(saveChip, sLp);
+    }
+
+    private void addScrollablePresetChip(String label, boolean selected, boolean leftGap,
+                                         int padH, int padV, int gap,
+                                         View.OnClickListener onClick,
+                                         View.OnLongClickListener onLongClick) {
+        TextView chip = UiTheme.makePresetChip(this, label, selected, onClick);
+        chip.setPadding(padH, padV, padH, padV);
+        if (onLongClick != null) {
+            chip.setLongClickable(true);
+            chip.setOnLongClickListener(onLongClick);
+        }
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (leftGap) lp.leftMargin = gap;
+        mPresetChipRow.addView(chip, lp);
+    }
+
+    private void applyScenePresetFromUi(String presetKey) {
+        mCfg.applyScenePreset(presetKey);
+        syncUiFromConfig();
+        if (mAacDirect.isDirectAvailable() || !mHookActive) {
+            mAacDirect.setConfig(MainActivity.this, presetKey);
+            mAacDirect.setParam(MainActivity.this, 5, mCfg.aacBassKey5);
+            mAacDirect.setParam(MainActivity.this, 6, 1.0f);
+        }
+        dispatchFullConfig(true);
+    }
+
+    private void applyUserPreset(ToneCraftConfig.UserPreset up) {
+        if (up == null || up.snapshot == null) return;
+        mCfg.copyParamsFrom(up.snapshot);
+        mCfg.activePreset = up.id;
+        mCfg.masterEnabled = true;
+        syncUiFromConfig();
+        dispatchFullConfig(true);
+        Toast.makeText(this, "已加载预设「" + up.name + "」", Toast.LENGTH_SHORT).show();
+    }
+
+    private void showSavePresetDialog() {
+        UiTheme.Palette p = UiTheme.colors(this);
+        final UiTheme.BottomSheet dlg = UiTheme.createM3Dialog(
+                this, "保存为自定义预设", "将当前所有调音参数存为可随时切换的命名预设");
+
+        final EditText nameInput = new EditText(this);
+        nameInput.setHint("输入预设名称（如：深夜低音）");
+        nameInput.setTextColor(p.onSurface);
+        nameInput.setHintTextColor(p.onSurfaceVariant);
+        nameInput.setTextSize(15);
+        nameInput.setSingleLine(true);
+        nameInput.setInputType(InputType.TYPE_CLASS_TEXT);
+        nameInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(24)});
+        nameInput.setBackground(UiTheme.roundedShape(
+                this, p.surfaceContainerHigh, p.outline, 1, 16));
+        int ih = UiTheme.dp(this, 14);
+        int iv = UiTheme.dp(this, 12);
+        nameInput.setPadding(ih, iv, ih, iv);
+        dlg.body.addView(nameInput, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Current parameter summary box
+        LinearLayout sumBox = new LinearLayout(this);
+        sumBox.setOrientation(LinearLayout.VERTICAL);
+        sumBox.setBackground(UiTheme.roundedShape(
+                this, p.surfaceContainerHigh, 0, 0, 16));
+        sumBox.setPadding(UiTheme.dp(this, 14), UiTheme.dp(this, 10),
+                UiTheme.dp(this, 14), UiTheme.dp(this, 10));
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sbLp.topMargin = UiTheme.dp(this, 12);
+
+        sumBox.addView(UiTheme.makeText(this, "当前参数摘要", 12, true, p.primary));
+        TextView sumTv = UiTheme.makeText(this, mCfg.humanParamSummary(), 12, false, p.onSurfaceVariant);
+        sumTv.setLineSpacing(UiTheme.dp(this, 2), 1.0f);
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stLp.topMargin = UiTheme.dp(this, 4);
+        sumBox.addView(sumTv, stLp);
+        dlg.body.addView(sumBox, sbLp);
+
+        TextView cancelBtn = UiTheme.makeButton(this, "取消", UiTheme.ButtonStyle.TEXT,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        dlg.dismiss();
+                    }
+                });
+        TextView saveBtn = UiTheme.makeButton(this, "保存", UiTheme.ButtonStyle.FILLED,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        String name = nameInput.getText() == null ? "" : nameInput.getText().toString().trim();
+                        if (name.isEmpty()) {
+                            Toast.makeText(MainActivity.this, "请输入预设名称", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        ToneCraftConfig.UserPreset saved = mCfg.saveUserPreset(name);
+                        if (saved != null) {
+                            syncUiFromConfig();
+                            dispatchFullConfig(true);
+                            Toast.makeText(MainActivity.this, "已保存预设「" + saved.name + "」", Toast.LENGTH_SHORT).show();
+                        }
+                        dlg.dismiss();
+                    }
+                });
+        LinearLayout.LayoutParams saveLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        saveLp.leftMargin = UiTheme.dp(this, 8);
+        dlg.footer.addView(cancelBtn);
+        dlg.footer.addView(saveBtn, saveLp);
+        dlg.show();
+    }
+
+    private void showDeletePresetDialog(final ToneCraftConfig.UserPreset up) {
+        if (up == null) return;
+        UiTheme.Palette p = UiTheme.colors(this);
+        final UiTheme.BottomSheet dlg = UiTheme.createM3Dialog(
+                this, "删除自定义预设", "确定要删除「" + up.name + "」吗？删除后无法恢复。");
+        TextView info = UiTheme.makeText(this,
+                up.snapshot != null ? up.snapshot.humanParamSummary() : "",
+                12, false, p.onSurfaceVariant);
+        info.setLineSpacing(UiTheme.dp(this, 2), 1.0f);
+        dlg.body.addView(info);
+
+        TextView cancelBtn = UiTheme.makeButton(this, "取消", UiTheme.ButtonStyle.TEXT,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        dlg.dismiss();
+                    }
+                });
+        TextView delBtn = UiTheme.makeButton(this, "删除", UiTheme.ButtonStyle.FILLED,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (mCfg.deleteUserPreset(up.id)) {
+                            syncUiFromConfig();
+                            dispatchFullConfig(true);
+                            Toast.makeText(MainActivity.this, "已删除预设「" + up.name + "」", Toast.LENGTH_SHORT).show();
+                        }
+                        dlg.dismiss();
+                    }
+                });
+        LinearLayout.LayoutParams delLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        delLp.leftMargin = UiTheme.dp(this, 8);
+        dlg.footer.addView(cancelBtn);
+        dlg.footer.addView(delBtn, delLp);
+        dlg.show();
     }
 
     private UiTheme.OnSliderChangeListener mbcListener(final int fieldIdx) {
@@ -833,10 +1054,7 @@ public class MainActivity extends Activity {
     }
 
     private void updatePresetChips() {
-        UiTheme.stylePresetChip(this, mChipMusic, ToneCraftConfig.PRESET_MUSIC.equals(mCfg.activePreset));
-        UiTheme.stylePresetChip(this, mChipMovie, ToneCraftConfig.PRESET_MOVIE.equals(mCfg.activePreset));
-        UiTheme.stylePresetChip(this, mChipGame, ToneCraftConfig.PRESET_GAME.equals(mCfg.activePreset));
-        UiTheme.stylePresetChip(this, mChipSpeech, ToneCraftConfig.PRESET_SPEECH.equals(mCfg.activePreset));
+        rebuildPresetChips();
     }
 
     /** Ultra-low-latency direct AAC key dispatch + system_server broadcast sync. */
@@ -874,8 +1092,21 @@ public class MainActivity extends Activity {
         refreshStatusViews();
     }
 
-    private void performFactoryReset() {
-        mCfg = ToneCraftConfig.createFactoryDefault();
+    /** Restore to built-in "默认增强音效" (assets/default_enhanced.json), preserving user presets. */
+    private void performRestoreDefaultEnhanced() {
+        ToneCraftConfig def = ToneCraftConfig.loadDefaultEnhancedFromAssets(this);
+        mCfg.copyParamsFrom(def);
+        mCfg.activePreset = ToneCraftConfig.PRESET_DEFAULT_ENHANCED;
+        syncUiFromConfig();
+        dispatchFullConfig(true);
+        Toast.makeText(this, "已恢复「默认增强音效」", Toast.LENGTH_SHORT).show();
+    }
+
+    /** Switch to built-in "出厂原声" (MUSIC + vol-linked key=5 + DP off), preserving user presets. */
+    private void applyFactoryStockPreset() {
+        ToneCraftConfig stock = ToneCraftConfig.createFactoryDefault();
+        mCfg.copyParamsFrom(stock);
+        mCfg.activePreset = ToneCraftConfig.PRESET_FACTORY;
         mLocalDp.apply(mCfg, false);
         mLocalDp.release();
         if (mAacDirect.isDirectAvailable() || !mHookActive) {
@@ -888,7 +1119,7 @@ public class MainActivity extends Activity {
         saveAppCache(mCfg);
         syncUiFromConfig();
         refreshStatusViews();
-        Toast.makeText(this, "已一键恢复出厂默认音频设置", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "已切换「出厂原声」（MUSIC · 音量联动 · DP 关闭）", Toast.LENGTH_SHORT).show();
     }
 
     private void broadcastConfigToSystem(boolean resetFactory) {
@@ -919,7 +1150,8 @@ public class MainActivity extends Activity {
         String dpInfo = mHookActive ? "由 system_server Session 0 托管" : ("本地托管 · " + mLocalDp.getStatus());
         mDiagText.setText("AAC 通路：" + aacPath
                 + "\n动态处理：" + dpInfo
-                + "\n持久化：/data/system/tonecraft.json + App 缓存"
+                + "\n持久化：/data/system/tonecraft.json (v" + ToneCraftConfig.SCHEMA_VERSION
+                + " · 自定义预设 " + mCfg.presets.size() + " 个)"
                 + (mHookActive ? ("\n钩子状态：" + hookStatus) : "\n提示：请在 LSPosed / Vector 勾选「系统框架 + NothingAudioEffectService」并重启以启用防覆写与开机自启"));
     }
 
@@ -976,7 +1208,7 @@ public class MainActivity extends Activity {
         if (cached != null && cached.trim().startsWith("{")) {
             return ToneCraftConfig.fromJsonString(cached);
         }
-        return ToneCraftConfig.createFactoryDefault();
+        return ToneCraftConfig.loadDefaultEnhancedFromAssets(this);
     }
 
     private void saveAppCache(ToneCraftConfig cfg) {

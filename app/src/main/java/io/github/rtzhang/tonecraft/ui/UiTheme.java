@@ -295,6 +295,24 @@ public final class UiTheme {
         return chip;
     }
 
+    public static TextView makeActionChip(Context ctx, String label, View.OnClickListener listener) {
+        Palette p = colors(ctx);
+        TextView chip = new TextView(ctx);
+        chip.setText(label);
+        chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        chip.setTypeface(fontMedium());
+        chip.setGravity(Gravity.CENTER);
+        chip.setMinHeight(dp(ctx, 40));
+        chip.setSingleLine(true);
+        chip.setPadding(dp(ctx, 14), dp(ctx, 8), dp(ctx, 14), dp(ctx, 8));
+        chip.setTextColor(p.primary);
+        chip.setBackground(rippleSurface(ctx, Color.TRANSPARENT, p.primary, 1, RADIUS_PILL, p.primary));
+        chip.setClickable(true);
+        chip.setFocusable(true);
+        if (listener != null) chip.setOnClickListener(listener);
+        return chip;
+    }
+
     public static void stylePresetChip(Context ctx, TextView chip, boolean selected) {
         Palette p = colors(ctx);
         if (selected) {
@@ -701,6 +719,69 @@ public final class UiTheme {
 
         scrim.addView(sheet, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+        dlg.setContentView(scrim, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        return new BottomSheet(dlg, body, footer);
+    }
+
+    /** Centered Material 3 Dialog (28dp rounded surfaceContainer card, soft-keyboard friendly). */
+    public static BottomSheet createM3Dialog(Context ctx, String title, String subtitle) {
+        Palette p = colors(ctx);
+        final Dialog dlg = new Dialog(ctx, android.R.style.Theme_DeviceDefault_NoActionBar);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        Window w = dlg.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            w.setStatusBarColor(Color.TRANSPARENT);
+            w.setNavigationBarColor(Color.TRANSPARENT);
+            if (Build.VERSION.SDK_INT >= 30) w.setDecorFitsSystemWindows(false);
+        }
+
+        FrameLayout scrim = new FrameLayout(ctx);
+        scrim.setBackgroundColor(Color.argb(145, 0, 0, 0));
+        scrim.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { dlg.dismiss(); }
+        });
+
+        LinearLayout card = new LinearLayout(ctx);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setClickable(true);
+        card.setBackground(roundedShape(ctx, p.surfaceContainer, p.outlineVariant, 1, RADIUS_PILL));
+        int pad = dp(ctx, 22);
+        card.setPadding(pad, pad, pad, dp(ctx, 18));
+
+        card.addView(makeText(ctx, title, 19, true, p.onSurface));
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView sub = makeText(ctx, subtitle, 12, false, p.onSurfaceVariant);
+            LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            sLp.topMargin = dp(ctx, 4);
+            card.addView(sub, sLp);
+        }
+
+        LinearLayout body = new LinearLayout(ctx);
+        body.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bLp.topMargin = dp(ctx, 14);
+        card.addView(body, bLp);
+
+        LinearLayout footer = new LinearLayout(ctx);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fLp.topMargin = dp(ctx, 18);
+        card.addView(footer, fLp);
+
+        FrameLayout.LayoutParams cLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        int marginH = dp(ctx, 24);
+        cLp.setMargins(marginH, dp(ctx, 24), marginH, dp(ctx, 24));
+        scrim.addView(card, cLp);
         dlg.setContentView(scrim, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         return new BottomSheet(dlg, body, footer);
